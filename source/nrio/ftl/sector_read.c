@@ -2,6 +2,11 @@
 #include "mapping.h"
 #include "zone_math.h"
 #include "../nand/page.h"
+#include "../nand/checked_read.h"
+
+bool nrio_browser_ecc;
+struct nrio_read_stats nrio_reads;
+
 /* A NAND page holds four sectors. Resolve the page and load spare once,
  * then use its selected row for each raw sector read. */
 ITCM_CODE void nrio_read_sector_with_mapping(void)
@@ -39,5 +44,24 @@ read_page:
         nrio_page_operation(NRIO_PAGE_READ_SPARE);
     }
     nrio_sector_in_page = sector & 3;
-    nrio_page_operation(NRIO_PAGE_READ_RAW_SECTOR);
+    if (nrio_bus_fault) return;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        nrio_page_operation(NRIO_PAGE_READ_RAW_SECTOR);
+        if (nrio_bus_fault || !nrio_browser_ecc) return;
+        int status = nrio_check_sector(nrio_read_buffer, nrio_spare + 16 * nrio_sector_in_page);
+        if (!attempt) ++nrio_reads.checked;
+        else ++nrio_reads.retries;
+        if (status < 3) {
+            if (status == 1) ++nrio_reads.corrected;
+            if (status == 2) ++nrio_reads.code_bits;
+            return;
+        }
+        // Repeat the NAND page selection, including its spare codes.
+        if (attempt < 2) {
+            nrio_page_operation(NRIO_PAGE_READ_SPARE);
+            if (nrio_bus_fault) return;
+        }
+    }
+    ++nrio_reads.failed;
+    nrio_latch_bus_fault();
 }

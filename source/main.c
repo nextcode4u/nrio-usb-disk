@@ -73,8 +73,15 @@ int tud_idle() {
 		}
 #endif
 		scanKeys();
-		if (keysDown() & KEY_START)
+		if (keysDown() & KEY_START) {
+#ifdef NRIO_ONLY
+			if (tud_mounted()) {
+				puts("Eject the drive on the PC first.");
+				continue;
+			}
+#endif
 			break;
+		}
 	
 		bool curr_key_lid = keysHeld() & KEY_LID;
 		if (last_key_lid != curr_key_lid) {
@@ -164,30 +171,37 @@ int main(void) {
     .role = TUSB_ROLE_DEVICE,
     .speed = TUSB_SPEED_AUTO
   };
-  bool usb_init_status = !isDSiMode() && tusb_init(BOARD_TUD_RHPORT, &dev_init);
 
   if (isDSiMode()) {
     printf(UI_COLOR_ERROR "This program is not compatible with DSi/3DS consoles.\n");
     exit_to_loader();
   }
 
-  ui_show_chip_id();
-
-  if (!usb_init_status) {
-    printf(UI_COLOR_ERROR "Could not initialize USB!\n");
-    exit_to_loader();
-  }
 
 #ifdef DSPICOHAXXSTATION
   picoInit(false);
 #endif
 
   if (!msc_dldi_initialize()) {
+#ifdef NRIO_ONLY
+    puts("Cannot open the N-Card.\nRun Check Cart in nrioTool.");
+#else
     printf(UI_COLOR_ERROR "Could not initialize DLDI!\n");
+#endif
     exit_to_loader();
   }
 
+  if (!tusb_init(BOARD_TUD_RHPORT, &dev_init)) {
+    printf(UI_COLOR_ERROR "Could not initialize USB!\n");
+    exit_to_loader();
+  }
+
+  ui_show_chip_id();
+#ifdef NRIO_ONLY
+  puts("Ready. Eject on the PC before\ndisconnecting the USB cable.");
+#else
   printf(UI_COLOR_INFO "Ready. Press START to exit.\n");
+#endif
   
   return tud_idle();
 }

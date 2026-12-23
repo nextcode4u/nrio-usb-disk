@@ -3,7 +3,6 @@
 #include "../nand/page.h"
 /* The spare area carries the page signature, logical block marker, and ECC.
  * Keep redundant copies of the block marker at offsets 7, 11, and 15. */
-
 ITCM_CODE void nrio_set_spare_markers(void)
 {
     u8 *spare = nrio_spare;
@@ -129,7 +128,7 @@ ITCM_CODE bool nrio_reload_validated_table(void)
 
 /* Compare first and last page markers to distinguish mapped, free, and
  * unfinished blocks. Also reject malformed markers and unusable blocks. */
-ITCM_CODE  u8 nrio_classify_physical_block(u8 block)
+u8 nrio_classify_physical_block(u8 block)
 {
     u8 retry = 2;
     do {

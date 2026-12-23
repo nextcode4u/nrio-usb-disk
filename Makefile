@@ -12,14 +12,25 @@ ARM_NONE_EABI_PATH	?= $(WONDERFUL_TOOLCHAIN)/toolchain/gcc-arm-none-eabi/bin/
 # ===========
 
 NAME		:= nrio-usb-disk
+DRIVER ?= generic
+ifeq ($(DRIVER),nrio)
+    NAME := nrio-usb-disk-nrio
+else ifeq ($(DRIVER),dspico)
+    NAME := nrio-usb-disk-dspico
+else ifneq ($(DRIVER),generic)
+    $(error DRIVER must be generic, nrio or dspico)
+endif
 VERSION		:= 0.2.5
-GIT_HASH	:= $(shell git rev-parse --short HEAD)
+GIT_HASH	:= $(shell git rev-parse --short HEAD 2>/dev/null || echo local)
 LTO		:= 1
 
 GAME_TITLE	:= nrio-usb-disk
 GAME_SUBTITLE	:=
 GAME_AUTHOR	:= v$(VERSION)
 GAME_ICON	:= icon.png
+ifeq ($(DRIVER),nrio)
+    GAME_SUBTITLE := N-Card USB
+endif
 
 # DLDI and internal SD slot of DSi
 # --------------------------------
@@ -45,6 +56,11 @@ NITROFSDIR	:=
 
 DEFINES		:= -DVERSION=\"$(VERSION)\" -DGIT_HASH=\"$(GIT_HASH)\" -DPICOLIBC_LONG_LONG_PRINTF_SCANF
 DEFINES		+= -DCFG_TUD_NRIO_DMA_CHANNEL=3
+ifeq ($(DRIVER),nrio)
+    DEFINES += -DNRIO_ONLY
+else ifeq ($(DRIVER),dspico)
+    DEFINES += -DDSPICO_ONLY -DSPICOHAXXSTATION
+endif
 
 # Libraries
 # ---------
@@ -113,6 +129,13 @@ SOURCES_S	:= $(shell find -L $(SOURCEDIRS) -name "*.s")
 SOURCES_C	:= $(shell find -L $(SOURCEDIRS) -name "*.c")
 SOURCES_CPP	:= $(shell find -L $(SOURCEDIRS) -name "*.cpp")
 
+ifneq ($(DRIVER),nrio)
+    SOURCES_C := $(filter-out source/nrio/%,$(SOURCES_C))
+endif
+ifneq ($(DRIVER),dspico)
+    SOURCES_C := $(filter-out source/dspico/%,$(SOURCES_C))
+endif
+
 # TinyUSB support
 # ---------------
 
@@ -148,9 +171,6 @@ CFLAGS		+= -std=gnu23 $(WARNFLAGS) $(INCLUDEFLAGS) $(DEFINES) \
 			$(ARCH) -O2 -ffunction-sections -fdata-sections \
 			-specs=$(SPECS)
 
-#		   -DNRIO_ONLY \
-#		   -DDSPICO_ONLY -DSPICOHAXXSTATION \
-
 CXXFLAGS	+= -std=gnu++20 $(WARNFLAGS) $(INCLUDEFLAGS) $(DEFINES) \
 			$(ARCH) -O2 -ffunction-sections -fdata-sections \
 			-fno-exceptions -fno-rtti \
@@ -158,6 +178,11 @@ CXXFLAGS	+= -std=gnu++20 $(WARNFLAGS) $(INCLUDEFLAGS) $(DEFINES) \
 
 LDFLAGS		:= $(ARCH) $(LIBDIRSFLAGS) -Wl,-Map,$(MAP) $(DEFINES) \
 			-Wl,--start-group $(LIBS) -Wl,--end-group -specs=$(SPECS)
+
+ifeq ($(DRIVER),nrio)
+# The integrated driver needs about 6.6 KiB of zero-initialized state.
+LDFLAGS += -Wl,--defsym,__dtcm_data_size=0x2000
+endif
 
 ifeq ($(LTO),1)
 CFLAGS		+= -flto
@@ -195,6 +220,12 @@ DEPS		:= $(OBJS:.o=.d)
 .PHONY: all clean dump dldipatch sdimage
 
 all: $(ROM)
+
+.PHONY: nrio dspico
+nrio:
+	$(MAKE) DRIVER=nrio all
+dspico:
+	$(MAKE) DRIVER=dspico all
 
 ifneq ($(strip $(NITROFSDIR)),)
 # Additional arguments for ndstool
@@ -234,7 +265,7 @@ dump: $(DUMP)
 
 clean:
 	@echo "  CLEAN"
-	$(V)$(RM) $(ROM) $(DUMP) build $(SDIMAGE)
+	$(V)$(RM) nrio-usb-disk.nds nrio-usb-disk-nrio.nds nrio-usb-disk-dspico.nds build $(SDIMAGE)
 
 sdimage:
 	@echo "  MKFATIMG $(SDIMAGE) $(SDROOT)"

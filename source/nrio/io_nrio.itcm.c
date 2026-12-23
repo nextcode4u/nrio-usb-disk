@@ -1,4 +1,6 @@
+#include "io_nrio.h"
 #include "ftl/state.h"
+#include "ftl/read-stats.h"
 #include "ftl/ftl.h"
 #include "ftl/geometry.h"
 
@@ -32,7 +34,7 @@ bool NRIO_WriteSectors(u32 sector, u32 count, const void *buffer)
            nrio_ftl_write(offset, buffer, bytes);
 }
 
-bool DLDI_ReadSectors(u32 sector, u32 count, void *buffer)
+bool NRIO_ReadSectors(u32 sector, u32 count, void *buffer)
 {
     u32 offset, bytes;
     if (!buffer || !nrio_byte_range(sector, count, nrio_sector_capacity, &offset, &bytes)) return false;
@@ -50,14 +52,16 @@ bool DLDI_ReadSectors(u32 sector, u32 count, void *buffer)
     return nrio_sector_capacity != 0;
 }
 
-// extern u32 __bss_start[], __bss_end[];
-
 bool NRIO_Startup(void)
 {
-    // A fresh mount must not reuse mapping or pending-write state from
-    // an earlier session in the same process.
-    /*for (u32 *p = __bss_start; (uintptr_t)p < (uintptr_t)__bss_end; ++p)
-        *p = 0;*/
+    nrio_reads = (struct nrio_read_stats){0};
+    nrio_browser_ecc = true;
     return nrio_ftl_init(0);
 }
 
+const DISC_INTERFACE io_nrio_ = {
+    0x4f49524e, // NRIO in little-endian byte order
+    FEATURE_MEDIUM_CANREAD | FEATURE_MEDIUM_CANWRITE | FEATURE_SLOT_NDS,
+    NRIO_Startup, NRIO_IsInserted, NRIO_ReadSectors, NRIO_WriteSectors,
+    NRIO_ClearStatus, NRIO_Shutdown
+};

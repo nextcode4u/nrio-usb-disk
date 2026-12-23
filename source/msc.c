@@ -23,6 +23,8 @@
  */
 
 #include <nds.h>
+#include <string.h>
+#include "msc.h"
 #include <nds/arm9/dldi.h>
 
 #include "tusb.h"
@@ -30,6 +32,8 @@
 
 #ifdef NRIO_ONLY
 	#include "nrio/io_nrio.h"
+	#include "nrio/ftl/state.h"
+	#include "nrio/volume.h"
 #else
 	#ifdef DSPICO_ONLY	
 		#include "dspico/io_dspico.h"
@@ -51,18 +55,36 @@ DTCM_DATA bool ejected = false;
 static bool errata_last_sector = false;
 
 
-#ifdef NRIO_ONLY
-	DTCM_DATA const DISC_INTERFACE *storage_io;
+#if defined(NRIO_ONLY) || defined(DSPICO_ONLY)
+static DTCM_DATA const DISC_INTERFACE *storage_io;
 #else
-	#ifdef DSPICO_ONLY
-		DTCM_DATA const DISC_INTERFACE *storage_io;
-	#else
-		const DISC_INTERFACE *storage_io;
-	#endif
+static const DISC_INTERFACE *storage_io;
 #endif
 
+#ifdef NRIO_ONLY
+static uint32_t volume_sectors;
 
-
+// Keep the USB drive inside the existing FAT volume and the bounds of
+// the live FTL. Reject an unreadable volume before USB enumeration.
+static bool open_volume(void) {
+  static uint8_t sector[512] __attribute__((aligned(4)));
+  if (!storage_io->readSectors(0, 1, sector)) return false;
+  uint32_t capacity = nrio_usb_fat_capacity(sector);
+  if (!capacity) {
+    uint32_t first, count;
+    if (!nrio_usb_fat_partition(sector, &first, &count) ||
+        first >= nrio_sector_capacity || count > nrio_sector_capacity - first ||
+        !storage_io->readSectors(first, 1, sector)) return false;
+    uint32_t filesystem = nrio_usb_fat_capacity(sector);
+    if (!filesystem || filesystem > count) return false;
+    capacity = first + count;
+  }
+  if (capacity > nrio_sector_capacity ||
+      !storage_io->readSectors(capacity - 1, 1, sector)) return false;
+  volume_sectors = capacity;
+  return true;
+}
+#endif
 
 // Initialize DLDI driver.
 bool msc_dldi_initialize(void) {
@@ -78,7 +100,19 @@ bool msc_dldi_initialize(void) {
 	#endif
 #endif
 		
-	if (!storage_io->startup() || !storage_io->isInserted())return false;
+	if (!storage_io || !storage_io->startup() || !storage_io->isInserted()) {
+		storage_io = NULL;
+		return false;
+	}
+#ifdef NRIO_ONLY
+	volume_sectors = 0;
+	if (!open_volume()) {
+		storage_io->shutdown();
+		storage_io = NULL;
+		return false;
+	}
+#endif
+	ejected = false;
 
 	// Some cartridges crash upon trying to access the final sector.
 #ifndef NRIO_ONLY
@@ -137,8 +171,13 @@ uint32_t tud_msc_inquiry2_cb(uint8_t lun, scsi_inquiry_resp_t* inquiry_resp, uin
 // Invoked when received Test Unit Ready command.
 // return true allowing host to read/write this LUN e.g SD card inserted
 bool tud_msc_test_unit_ready_cb(uint8_t lun) {
-  // RAM disk is ready until ejected
-  if (ejected) {
+#ifdef NRIO_ONLY
+  if (!nrio_sector_capacity && !ejected) {
+    tud_msc_set_sense(lun, SCSI_SENSE_NOT_READY, 0x04, 0x00);
+    return false;
+  }
+#endif
+  if (ejected || !storage_io) {
     // Additional Sense 3A-00 is NOT_FOUND
     tud_msc_set_sense(lun, SCSI_SENSE_NOT_READY, 0x3a, 0x00);
     return false;
@@ -147,6 +186,11 @@ bool tud_msc_test_unit_ready_cb(uint8_t lun) {
   return true;
 }
 
+#ifdef NRIO_ONLY
+uint32_t msc_find_block_count(void) {
+  return storage_io && !ejected && nrio_sector_capacity ? volume_sectors : 0;
+}
+#else
 static uint32_t block_count_cached = 0;
 
 static uint8_t sector_buffer[512];
@@ -155,9 +199,7 @@ uint32_t msc_find_block_count(void) {
   if (block_count_cached)
     return block_count_cached;
 
-  // Read sector 0
-  //const DISC_INTERFACE *io = dldiGetInternal();
-  storage_io->readSectors(0, 1, sector_buffer);
+  if (!storage_io || !storage_io->readSectors(0, 1, sector_buffer)) return 0;
 
   uint16_t footer = *((uint16_t*) (sector_buffer + 510));
   if (footer == 0xAA55) {
@@ -195,12 +237,15 @@ uint32_t msc_find_block_count(void) {
   return block_count_cached;
 }
 
+#endif
+
 // Invoked when received SCSI_CMD_READ_CAPACITY_10 and SCSI_CMD_READ_FORMAT_CAPACITY to determine the disk size
 // Application update block count and block size
 void tud_msc_capacity_cb(uint8_t lun, uint32_t* block_count, uint16_t* block_size) {
   (void) lun;
 
-  *block_count = msc_find_block_count() - (errata_last_sector ? 1 : 0);
+  const uint32_t sectors = msc_find_block_count();
+  *block_count = sectors && errata_last_sector ? sectors - 1 : sectors;
   *block_size  = 512;
 }
 
@@ -211,57 +256,72 @@ bool tud_msc_start_stop_cb(uint8_t lun, uint8_t power_condition, bool start, boo
   (void) lun;
   (void) power_condition;
 
-  if (load_eject) {
-    if (start) {
-      // load disk storage
-    } else {
-      // unload disk storage
-      if (!ejected) {
-        printf(UI_COLOR_INFO "Storage ejected.\n");
-        ejected = true;
-      }
-    }
+  if (load_eject && !start && !ejected) {
+    printf(UI_COLOR_INFO "Storage ejected.\n");
+    ejected = true;
   }
 
   return true;
 }
 
-// Callback invoked when received READ10 command.
-// Copy disk's data to buffer (up to bufsize) and return number of copied bytes.
-int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buffer, uint32_t bufsize) {
-  // const DISC_INTERFACE *io = dldiGetInternal();
-
-  ui_toggle_blink_activity();
-  if (!(bufsize & 0x1FF) && !offset && storage_io->readSectors(lba, bufsize >> 9, buffer)) {
-    ui_toggle_blink_activity();
-    return bufsize;
-  } else {
-    ui_toggle_blink_activity();
-    printf(UI_COLOR_ERROR "Read error [%ld, %ld]\n", lba, bufsize);
-    return 0;
+// TinyUSB treats a zero return as busy. Report invalid requests and
+// failed media operations as errors so the host does not retry forever.
+static bool transfer_valid(uint8_t lun, uint32_t lba, uint32_t offset,
+                           const void *buffer, uint32_t bytes) {
+  if (!tud_msc_test_unit_ready_cb(lun)) return false;
+  if (!buffer || !bytes || (bytes & 511) || offset || bytes > INT32_MAX) {
+    tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, 0x24, 0);
+    return false;
   }
+#ifdef NRIO_ONLY
+  if (!nrio_usb_transfer_fits(volume_sectors, lba, offset, bytes)) {
+    tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, 0x21, 0);
+    return false;
+  }
+#else
+  (void)lba;
+#endif
+  return true;
+}
+
+int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void *buffer, uint32_t bufsize) {
+  if (!transfer_valid(lun, lba, offset, buffer, bufsize)) return TUD_MSC_RET_ERROR;
+  ui_toggle_blink_activity();
+  bool ok = storage_io->readSectors(lba, bufsize >> 9, buffer);
+  ui_toggle_blink_activity();
+  if (!ok) {
+    tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, 0x11, 0);
+    return TUD_MSC_RET_ERROR;
+  }
+  return bufsize;
 }
 
 bool tud_msc_is_writable_cb(uint8_t lun) {
   (void) lun;
 
-  return true;
+#ifdef NRIO_ONLY
+  if (!nrio_sector_capacity) return false;
+#endif
+  return storage_io && !ejected && storage_io->writeSectors &&
+         (storage_io->features & FEATURE_MEDIUM_CANWRITE);
 }
 
 // Callback invoked when received WRITE10 command.
 // Process data in buffer to disk's storage and return number of written bytes
 int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset, uint8_t* buffer, uint32_t bufsize) {
-  // const DISC_INTERFACE *io = dldiGetInternal();
-
-  ui_toggle_blink_write_activity();
-  if (!(bufsize & 0x1FF) && !offset && storage_io->writeSectors(lba, bufsize >> 9, buffer)) {
-    ui_toggle_blink_write_activity();
-    return bufsize;
-  } else {
-    ui_toggle_blink_write_activity();
-    printf(UI_COLOR_ERROR "Write error [%ld, %ld]\n", lba, bufsize);
-    return 0;
+  if (!transfer_valid(lun, lba, offset, buffer, bufsize)) return TUD_MSC_RET_ERROR;
+  if (!tud_msc_is_writable_cb(lun)) {
+    tud_msc_set_sense(lun, SCSI_SENSE_DATA_PROTECT, 0x27, 0);
+    return TUD_MSC_RET_ERROR;
   }
+  ui_toggle_blink_write_activity();
+  bool ok = storage_io->writeSectors(lba, bufsize >> 9, buffer);
+  ui_toggle_blink_write_activity();
+  if (!ok) {
+    tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, 0x0c, 0);
+    return TUD_MSC_RET_ERROR;
+  }
+  return bufsize;
 }
 
 // Callback invoked when received an SCSI command not in built-in list below
